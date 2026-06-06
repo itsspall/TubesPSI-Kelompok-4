@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates id="template" xml:space="preserve">
+    <t t-name="pos_home_decor_theme.ProductCard" t-inherit="point_of_sale.ProductCard" t-inherit-mode="extension">
+        <!-- Tambahkan class modern ke article -->
+        <xpath expr="//article" position="attributes">
+            <attribute name="class" add="hd-modern-card" separator=" "/>
+        </xpath>
+        
+        <!-- Tambahkan tombol +/- setelah elemen nama produk (karena price-tag sudah tidak ada di Odoo 18) -->
+        <xpath expr="//*[hasclass('product-name')]" position="after">
+            <div class="hd-qty-controls" t-on-click.stop="">
+                <button class="hd-btn" t-on-click="() => this.updateQty(-1)">-</button>
+                <span class="hd-val"><t t-esc="props.productCartQty || 0"/></span>
+                <button class="hd-btn plus" t-on-click="() => this.updateQty(1)">+</button>
+            </div>
+        </xpath>
+    </t>
+</templates>
