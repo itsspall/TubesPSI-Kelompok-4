@@ -1,8 +1,8 @@
 {
     'name': 'Payment Provider: Midtrans',
-    'version': '17.0.1.0.0',
+    'version': '18.0.1.0.0',
     'category': 'Accounting/Payment Providers',
-    'summary': 'Payment provider for Midtrans QRIS (Indonesia)',
+    'summary': 'Payment provider for Midtrans (Indonesia)',
     'depends': ['payment', 'point_of_sale'],
     'data': [
         'views/payment_provider_views.xml',

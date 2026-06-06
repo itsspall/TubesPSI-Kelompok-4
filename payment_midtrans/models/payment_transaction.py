@@ -29,11 +29,19 @@ class PaymentTransaction(models.Model):
                 "order_id": self.reference,
                 "gross_amount": int(self.amount),
             },
+            "item_details": [{
+                "id": self.reference,
+                "price": int(self.amount),
+                "quantity": 1,
+                "name": f"Payment {self.reference}",
+            }],
             "enabled_payments": [
                 "qris",
                 "gopay",
                 "bank_transfer",
-                "shopeepay"
+                "shopeepay",
+                "credit_card",
+                "kredivo",
             ]
         }
 
@@ -54,7 +62,7 @@ class PaymentTransaction(models.Model):
 
         transaction_status = notification_data.get('transaction_status')
 
-        if transaction_status == 'settlement':
+        if transaction_status in ['settlement', 'capture']:
             self._set_done()
 
         elif transaction_status == 'pending':
