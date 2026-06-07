@@ -28,4 +28,4 @@ class PaymentProvider(models.Model):
         default_codes = super()._get_default_payment_method_codes()
         if self.code != 'midtrans':
             return default_codes
-        return {*default_codes, 'card'}
+        return default_codes | {'card'}

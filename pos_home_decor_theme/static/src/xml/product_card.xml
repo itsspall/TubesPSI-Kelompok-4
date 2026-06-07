@@ -6,7 +6,7 @@
             <attribute name="class" add="hd-modern-card" separator=" "/>
         </xpath>
         
-        <!-- Tambahkan tombol +/- setelah elemen nama produk (karena price-tag sudah tidak ada di Odoo 18) -->
+        <!-- Tambahkan tombol +/- setelah elemen nama produk -->
         <xpath expr="//*[hasclass('product-name')]" position="after">
             <div class="hd-qty-controls" t-on-click.stop="">
                 <button class="hd-btn" t-on-click="() => this.updateQty(-1)">-</button>

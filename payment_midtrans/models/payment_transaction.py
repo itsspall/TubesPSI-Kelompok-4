@@ -1,7 +1,7 @@
 import logging
 import midtransclient
 
-from odoo import models
+from odoo import models, api
 
 _logger = logging.getLogger(__name__)
 
@@ -10,7 +10,6 @@ class PaymentTransaction(models.Model):
     _inherit = 'payment.transaction'
 
     def _get_specific_rendering_values(self, processing_values):
-
         res = super()._get_specific_rendering_values(processing_values)
 
         if self.provider_code != 'midtrans':
@@ -53,20 +52,23 @@ class PaymentTransaction(models.Model):
             'api_url': transaction['redirect_url'],
         }
 
-    def _process_notification_data(self, notification_data):
+    # Kompatibilitas Odoo 19: Proses Webhook menggunakan standar baru
+    @api.model
+    def _extract_reference(self, provider_code, payment_data):
+        if provider_code != 'midtrans':
+            return super()._extract_reference(provider_code, payment_data)
+        return payment_data.get('order_id')
 
-        super()._process_notification_data(notification_data)
-
+    def _apply_updates(self, payment_data):
         if self.provider_code != 'midtrans':
-            return
+            return super()._apply_updates(payment_data)
 
-        transaction_status = notification_data.get('transaction_status')
+        self.provider_reference = payment_data.get('transaction_id')
 
-        if transaction_status in ['settlement', 'capture']:
+        transaction_status = payment_data.get('transaction_status')
+        if transaction_status == 'settlement':
             self._set_done()
-
         elif transaction_status == 'pending':
             self._set_pending()
-
         elif transaction_status in ['expire', 'cancel', 'deny']:
             self._set_canceled()

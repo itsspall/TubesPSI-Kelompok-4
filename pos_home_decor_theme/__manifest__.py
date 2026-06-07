@@ -1,6 +1,6 @@
 {
     'name': 'Home Decor POS Theme',
-    'version': '18.0.1.0.0',
+    'version': '19.0.1.0.0',
     'category': 'Point of Sale',
     'summary': 'Modern Home Decor UI for Point of Sale',
     'depends': ['point_of_sale'],

@@ -2,6 +2,8 @@
 
 import { patch } from "@web/core/utils/patch";
 import { PaymentScreen } from "@point_of_sale/app/screens/payment_screen/payment_screen";
+import { rpc } from "@web/core/network/rpc";
+import { onWillUnmount } from "@odoo/owl";
 
 const MIDTRANS_PAYMENT_TYPES = [
     { value: 'qris', label: 'QRIS', sub: 'OVO, Dana, LinkAja, etc', icon: '/payment_midtrans/static/src/img/qris.png' },
@@ -16,8 +18,10 @@ patch(PaymentScreen.prototype, {
     setup() {
         super.setup(...arguments);
         this.midtransPolling = null;
-        this.midtransPopup = null;
         this._injectMidtransStyles();
+        onWillUnmount(() => {
+            this._closePendingOverlay();
+        });
     },
 
     _injectMidtransStyles() {
@@ -68,20 +72,15 @@ patch(PaymentScreen.prototype, {
         document.head.appendChild(style);
     },
 
-    addNewPaymentLine(paymentMethod) {
+    async addNewPaymentLine(paymentMethod) {
+        console.log("[Midtrans POS] addNewPaymentLine called. Method:", paymentMethod.name, "use_midtrans flag:", paymentMethod.use_midtrans);
         if (!paymentMethod.use_midtrans) {
+            console.log("[Midtrans POS] Skipped Midtrans flow because use_midtrans is falsy/undefined.");
             return super.addNewPaymentLine(...arguments);
         }
+        console.log("[Midtrans POS] Intercepted. Showing payment type selector.");
         this._showMidtransTypeSelector(paymentMethod);
         return true;
-    },
-
-    addPaymentLine(paymentMethod) {
-        if (paymentMethod.use_midtrans) {
-            this._showMidtransTypeSelector(paymentMethod);
-            return true;
-        }
-        return super.addPaymentLine(...arguments);
     },
 
     _showMidtransTypeSelector(paymentMethod) {
@@ -129,133 +128,193 @@ patch(PaymentScreen.prototype, {
         document.getElementById('midtrans-close-btn').addEventListener('click', closeBtn);
     },
 
-    async _callMidtransRpc(route, params) {
-        // Find RPC service dynamically in Odoo 18 POS
-        const rpcService = this.env.services.rpc || this.env.services.jsonrpc;
-        if (typeof rpcService === 'function') {
-            return await rpcService(route, params);
+    async _loadSnapScript(isProduction, clientKey) {
+        if (window.snap) {
+            return Promise.resolve();
         }
-        
-        // Fallback for Odoo 18 if service is inside an object
-        if (rpcService && typeof rpcService.query === 'function') {
-            return await rpcService.query({ route, params });
-        }
-
-        // Final fallback: use native fetch with Odoo session context
-        const response = await fetch(route, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ jsonrpc: "2.0", method: "call", params })
+        return new Promise((resolve) => {
+            const scriptId = "midtrans-snap-js";
+            let script = document.getElementById(scriptId);
+            if (script) {
+                const checkInterval = setInterval(() => {
+                    if (window.snap) {
+                        clearInterval(checkInterval);
+                        resolve();
+                    }
+                }, 100);
+                return;
+            }
+            script = document.createElement("script");
+            script.id = scriptId;
+            script.src = isProduction
+                ? "https://app.midtrans.com/snap/snap.js"
+                : "https://app.sandbox.midtrans.com/snap/snap.js";
+            if (clientKey) {
+                script.setAttribute("data-client-key", clientKey);
+            }
+            script.onload = () => {
+                console.log("[Midtrans POS] snap.js loaded successfully.");
+                resolve();
+            };
+            script.onerror = (e) => {
+                console.error("[Midtrans POS] Failed to load snap.js:", e);
+                resolve();
+            };
+            document.head.appendChild(script);
         });
-        const result = await response.json();
-        return result.result;
     },
 
     async _midtransPayment(paymentMethod, paymentType) {
         const order = this.currentOrder;
-        const amount = order.get_due();
+        const amount = order.remainingDue;
+        console.log("[Midtrans POS] Initiating Snap transaction. Total amount:", amount);
 
-        if (amount <= 0) return;
+        if (amount <= 0) {
+            console.warn("[Midtrans POS] Aborted: amount is less than or equal to 0.");
+            return;
+        }
 
-        const orderId = `POS-${order.uid}-${Date.now()}`;
+        const shortUuid = (order.uuid || 'manual').slice(0, 8);
+        const orderId = `POS-${shortUuid}-${Date.now()}`;
+        console.log("[Midtrans POS] Order generated ID:", orderId);
 
         let result;
         try {
-            result = await this._callMidtransRpc('/pos/midtrans/create_transaction', {
+            console.log("[Midtrans POS] Sending RPC request /pos/midtrans/create_snap_token...");
+            result = await rpc('/pos/midtrans/create_snap_token', {
                 order_id: orderId,
                 amount: amount,
-                payment_method_id: paymentMethod.id,
-                payment_type: paymentType,
+                payment_type: paymentType
             });
+            console.log("[Midtrans POS] RPC response received:", result);
         } catch (e) {
-            console.error("Midtrans error:", e);
-            alert("Gagal membuat transaksi: " + (e.message || e));
+            console.error("[Midtrans POS] RPC create_snap_token exception:", e);
+            alert("Gagal membuat transaksi Midtrans: " + (e.message || e));
             return;
         }
 
         if (result && result.error) {
+            console.error("[Midtrans POS] RPC returned application error:", result.error);
             alert("Midtrans Error: " + result.error);
             return;
         }
 
-        if (result && result.redirect_url) {
-            this._showMidtransSnap(result.redirect_url, orderId, amount, paymentMethod);
+        if (result && result.token) {
+            console.log("[Midtrans POS] Snap token successfully fetched. Loading snap.js...");
+            await this._loadSnapScript(result.is_production, result.client_key);
+            if (!window.snap) {
+                alert("Gagal memuat library Midtrans Snap. Periksa koneksi internet Anda.");
+                return;
+            }
+
+            console.log("[Midtrans POS] Triggering window.snap.pay for token:", result.token);
+            window.snap.pay(result.token, {
+                onSuccess: (snapResult) => {
+                    console.log("[Midtrans POS] Snap payment success:", snapResult);
+                    this._completeMidtransPayment(paymentMethod, amount);
+                },
+                onPending: (snapResult) => {
+                    console.log("[Midtrans POS] Snap payment pending:", snapResult);
+                    this._showMidtransPendingOverlay(orderId, amount, paymentMethod);
+                },
+                onError: (snapResult) => {
+                    console.error("[Midtrans POS] Snap payment error:", snapResult);
+                    alert("Pembayaran gagal: " + (snapResult.status_message || ""));
+                },
+                onClose: () => {
+                    console.log("[Midtrans POS] Snap window closed by user.");
+                    this._showMidtransPendingOverlay(orderId, amount, paymentMethod);
+                }
+            });
+        } else {
+            console.warn("[Midtrans POS] RPC response does not contain 'token'. Result was:", result);
         }
     },
 
-    _showMidtransSnap(redirectUrl, orderId, amount, paymentMethod) {
-        const popupWidth = 600;
-        const popupHeight = 700;
-        const left = (screen.width - popupWidth) / 2;
-        const top = (screen.height - popupHeight) / 2;
-
-        this.midtransPopup = window.open(
-            redirectUrl,
-            'MidtransPayment',
-            `width=${popupWidth},height=${popupHeight},left=${left},top=${top},scrollbars=yes,resizable=yes`
-        );
+    _showMidtransPendingOverlay(orderId, amount, paymentMethod) {
+        if (document.getElementById('midtrans-pending-overlay')) {
+            return;
+        }
 
         const overlay = document.createElement('div');
         overlay.className = 'midtrans-overlay';
-        overlay.id = 'midtrans-overlay';
+        overlay.id = 'midtrans-pending-overlay';
         overlay.innerHTML = `
             <div class="midtrans-modal" style="text-align: center; padding: 32px;">
                 <div style="font-size: 64px; margin-bottom: 16px;">⏳</div>
                 <h2 style="margin-bottom: 8px;">Menunggu Pembayaran</h2>
                 <p style="color: #666; margin-bottom: 24px;">Total Tagihan: <br><b style="font-size: 24px; color: #1a1a1a;">Rp ${parseInt(amount).toLocaleString('id-ID')}</b></p>
                 <div style="background: #fff8f0; border: 1px solid #ffe0b2; padding: 16px; border-radius: 12px; margin-bottom: 24px;">
-                    <p style="margin: 0; font-size: 14px; color: #e65100;">Selesaikan pembayaran pada jendela yang terbuka.</p>
+                    <p style="margin: 0; font-size: 14px; color: #e65100;">Selesaikan pembayaran pada jendela yang terbuka atau aplikasi Anda.</p>
                 </div>
-                <button class="midtrans-btn-cancel" id="midtrans-cancel-btn" style="background: #ff5252;">Batalkan Transaksi</button>
+                <div style="display:flex;justify-content:center;gap:12px;">
+                    <button id="midtrans-pending-confirm-btn" style="padding:12px 24px;background:#28a745;color:white;border:none;border-radius:12px;cursor:pointer;font-size:16px;font-weight:600;flex:1;">Konfirmasi Manual</button>
+                    <button id="midtrans-pending-cancel-btn" class="midtrans-btn-cancel" style="background:#ff5252;flex:1;">Batal</button>
+                </div>
             </div>
         `;
         document.body.appendChild(overlay);
 
-        document.getElementById('midtrans-cancel-btn').addEventListener('click', () => {
-            this._closeMidtrans();
+        document.getElementById('midtrans-pending-confirm-btn').addEventListener('click', () => {
+            console.log("[Midtrans POS] Manual confirmation clicked.");
+            this._completeMidtransPayment(paymentMethod, amount);
         });
 
+        document.getElementById('midtrans-pending-cancel-btn').addEventListener('click', () => {
+            console.log("[Midtrans POS] Cancel clicked on pending overlay.");
+            this._closePendingOverlay();
+        });
+
+        console.log("[Midtrans POS] Starting status polling every 3 seconds for order:", orderId);
         this.midtransPolling = setInterval(async () => {
             try {
-                if (this.midtransPopup && this.midtransPopup.closed) {
-                    this._closeMidtrans();
-                    return;
-                }
-
-                const status = await this._callMidtransRpc('/pos/midtrans/check_status', {
+                console.log("[Midtrans POS] Polling order status:", orderId);
+                const status = await rpc('/pos/midtrans/check_status', {
                     order_id: orderId,
-                    payment_method_id: paymentMethod.id,
                 });
+                console.log("[Midtrans POS] Polling response:", status);
+
                 if (status && (status.transaction_status === 'settlement' || status.transaction_status === 'capture')) {
-                    this._closeMidtrans();
-
-                    // Add the payment line
-                    this.currentOrder.add_paymentline(paymentMethod);
-                    const line = this.currentOrder.get_paymentlines().slice(-1)[0];
-                    if (line) {
-                        line.set_amount(amount);
-                    }
-                    this.numberBuffer.reset();
+                    console.log("[Midtrans POS] Payment settlement detected via polling!");
+                    this._completeMidtransPayment(paymentMethod, amount);
                 } else if (status && ['expire', 'cancel', 'deny'].includes(status.transaction_status)) {
-
+                    console.warn("[Midtrans POS] Payment status indicates failure/cancellation:", status.transaction_status);
                     alert("Pembayaran dibatalkan atau kedaluwarsa.");
+                    this._closePendingOverlay();
                 }
             } catch (e) {
-                console.error("Polling error:", e);
+                console.error("[Midtrans POS] Polling status error:", e);
             }
         }, 3000);
     },
 
-    _closeMidtrans() {
+    _completeMidtransPayment(paymentMethod, amount) {
+        this._closePendingOverlay();
+        const paymentResult = this.currentOrder.addPaymentline(paymentMethod);
+        if (paymentResult && paymentResult.status) {
+            const line = paymentResult.data;
+            line.setAmount(amount);
+            console.log("[Midtrans POS] Payment line completed with amount:", amount);
+        } else if (!paymentResult || !paymentResult.status) {
+            // Odoo 19 fallback direct addition
+            const line = this.currentOrder.get_paymentlines().slice(-1)[0];
+            if (line) {
+                line.setAmount(amount);
+            }
+        }
+        this.numberBuffer.reset();
+    },
+
+    _closePendingOverlay() {
         if (this.midtransPolling) {
+            console.log("[Midtrans POS] Clearing polling interval.");
             clearInterval(this.midtransPolling);
             this.midtransPolling = null;
         }
-        if (this.midtransPopup && !this.midtransPopup.closed) {
-            this.midtransPopup.close();
+        const overlay = document.getElementById('midtrans-pending-overlay');
+        if (overlay) {
+            console.log("[Midtrans POS] Removing pending overlay from DOM.");
+            overlay.remove();
         }
-        this.midtransPopup = null;
-        const overlay = document.getElementById('midtrans-overlay');
-        if (overlay) overlay.remove();
     },
 });
